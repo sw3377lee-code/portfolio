@@ -1,0 +1,10 @@
+﻿node_modules/
+.next/
+out/
+.env.local
+.env*.local
+coverage/
+*.tsbuildinfo
+
+# Local project configuration and planning
+/PLAN.md

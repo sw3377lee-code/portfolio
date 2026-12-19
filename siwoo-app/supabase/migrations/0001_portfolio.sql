@@ -1,0 +1,46 @@
+create extension if not exists pgcrypto;
+create table public.portfolio_admins (user_id uuid primary key references auth.users(id) on delete cascade);
+create table public.portfolio_profile (id smallint primary key default 1 check (id=1), site_title text not null, headline text not null, introduction text not null, keywords text[] not null default '{}', avatar_asset_id uuid, created_at timestamptz not null default now(), updated_at timestamptz not null default now());
+create table public.portfolio_entries (id uuid primary key default gen_random_uuid(), section text not null check (section in ('award','certificate','interest','skill','club','volunteer','work')), title text not null, subtitle text, description text, year smallint, start_date date, end_date date, organization text, result text, hours numeric check (hours >= 0), tags text[] not null default '{}', external_url text check (external_url is null or external_url ~* '^https?://'), is_published boolean not null default false, sort_order integer not null default 0, created_at timestamptz not null default now(), updated_at timestamptz not null default now());
+create table public.portfolio_assets (id uuid primary key default gen_random_uuid(), entry_id uuid references public.portfolio_entries(id) on delete cascade, object_path text not null unique, original_name text not null, mime_type text not null check (mime_type in ('image/jpeg','image/png','image/webp','application/pdf')), size_bytes bigint not null check (size_bytes > 0 and size_bytes <= 10485760), alt_text text not null default '', sort_order integer not null default 0, created_at timestamptz not null default now());
+alter table public.portfolio_profile add constraint profile_avatar_fk foreign key (avatar_asset_id) references public.portfolio_assets(id) on delete set null;
+create index portfolio_entries_order_idx on public.portfolio_entries(section,sort_order,created_at,id);
+create index portfolio_assets_entry_idx on public.portfolio_assets(entry_id,sort_order,created_at,id);
+create function public.portfolio_touch_updated_at() returns trigger language plpgsql set search_path = '' as $$ begin new.updated_at = now(); return new; end $$;
+create trigger profile_updated before update on public.portfolio_profile for each row execute function public.portfolio_touch_updated_at();
+create trigger entry_updated before update on public.portfolio_entries for each row execute function public.portfolio_touch_updated_at();
+alter table public.portfolio_admins enable row level security;
+alter table public.portfolio_profile enable row level security;
+alter table public.portfolio_entries enable row level security;
+alter table public.portfolio_assets enable row level security;
+revoke all on public.portfolio_admins, public.portfolio_profile, public.portfolio_entries, public.portfolio_assets from anon, authenticated;
+grant select on public.portfolio_admins to authenticated;
+grant select on public.portfolio_profile, public.portfolio_entries, public.portfolio_assets to anon, authenticated;
+grant insert, update on public.portfolio_profile to authenticated;
+grant insert, update, delete on public.portfolio_entries, public.portfolio_assets to authenticated;
+create policy admins_self on public.portfolio_admins for select to authenticated using (user_id = (select auth.uid()));
+create policy profile_read on public.portfolio_profile for select to anon, authenticated using (true);
+create policy profile_insert on public.portfolio_profile for insert to authenticated with check (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+create policy profile_update on public.portfolio_profile for update to authenticated using (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid()))) with check (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+create policy entries_read on public.portfolio_entries for select to anon, authenticated using (is_published); create policy entries_admin_read on public.portfolio_entries for select to authenticated using (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+create policy entries_insert on public.portfolio_entries for insert to authenticated with check (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+create policy entries_update on public.portfolio_entries for update to authenticated using (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid()))) with check (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+create policy entries_delete on public.portfolio_entries for delete to authenticated using (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+create policy assets_read on public.portfolio_assets for select to anon, authenticated using (exists (select 1 from public.portfolio_entries e where e.id = portfolio_assets.entry_id and e.is_published) or exists (select 1 from public.portfolio_profile p where p.avatar_asset_id = portfolio_assets.id and portfolio_assets.entry_id is null)); create policy assets_admin_read on public.portfolio_assets for select to authenticated using (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+create policy assets_insert on public.portfolio_assets for insert to authenticated with check (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+create policy assets_update on public.portfolio_assets for update to authenticated using (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid()))) with check (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+create policy assets_delete on public.portfolio_assets for delete to authenticated using (exists (select 1 from public.portfolio_admins where user_id = (select auth.uid())));
+insert into storage.buckets (id,name,public,file_size_limit,allowed_mime_types) values ('portfolio-media','portfolio-media',false,10485760,array['image/jpeg','image/png','image/webp','application/pdf']) on conflict (id) do update set public=false,file_size_limit=excluded.file_size_limit,allowed_mime_types=excluded.allowed_mime_types;
+create policy portfolio_objects_read on storage.objects for select to anon, authenticated using (bucket_id='portfolio-media' and exists (select 1 from public.portfolio_assets a where a.object_path=objects.name)); create policy portfolio_objects_admin_read on storage.objects for select to authenticated using (bucket_id='portfolio-media' and exists (select 1 from public.portfolio_admins where user_id=(select auth.uid())));
+create policy portfolio_objects_insert on storage.objects for insert to authenticated with check (bucket_id='portfolio-media' and exists (select 1 from public.portfolio_admins where user_id=(select auth.uid())));
+create policy portfolio_objects_update on storage.objects for update to authenticated using (bucket_id='portfolio-media' and exists (select 1 from public.portfolio_admins where user_id=(select auth.uid()))) with check (bucket_id='portfolio-media' and exists (select 1 from public.portfolio_admins where user_id=(select auth.uid())));
+create policy portfolio_objects_delete on storage.objects for delete to authenticated using (bucket_id='portfolio-media' and exists (select 1 from public.portfolio_admins where user_id=(select auth.uid())));
+create function public.portfolio_reorder(p_section text, p_ids uuid[]) returns void language plpgsql security invoker set search_path = '' as $$
+begin
+  if not exists (select 1 from public.portfolio_admins where user_id = auth.uid()) then raise exception 'forbidden'; end if;
+  if cardinality(p_ids) <> (select count(*) from public.portfolio_entries where section=p_section) or cardinality(p_ids) <> (select count(distinct x) from unnest(p_ids) x) or exists (select 1 from unnest(p_ids) x where not exists (select 1 from public.portfolio_entries e where e.id=x and e.section=p_section)) then raise exception 'invalid ordering'; end if;
+  update public.portfolio_entries e set sort_order = u.ord::integer from unnest(p_ids) with ordinality as u(id,ord) where e.id=u.id and e.section=p_section;
+end $$;
+revoke all on function public.portfolio_reorder(text,uuid[]) from public, anon;
+grant execute on function public.portfolio_reorder(text,uuid[]) to authenticated;
+
